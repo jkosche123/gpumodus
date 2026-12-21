@@ -123,6 +123,7 @@ ColumnLayout {
             text: i18n("Modus: %1", view.gm.modeTitle())
             font.weight: Font.DemiBold
             Layout.fillWidth: true
+            elide: Text.ElideRight
         }
         PlasmaComponents3.Label {
             visible: view.s !== null

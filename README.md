@@ -1,6 +1,6 @@
 # GPU-Modus
 
-Plasma-6-Widget für AMD-Radeon-Karten (amdgpu). Damit wählst du per Klick einen von vier Energiemodi oder die **Automatik**, die selbst je nach Last umschaltet. Das Widget zeigt live Auslastung, Verbrauch, Temperatur und Takt der Karte.
+Panel-Widget für AMD-Radeon-Karten (amdgpu), für **Plasma 6**, **Plasma 5** und **Cinnamon** (Linux Mint). Damit wählst du per Klick einen von vier Energiemodi oder die **Automatik**, die selbst je nach Last umschaltet. Das Widget zeigt live Auslastung, Verbrauch, Temperatur und Takt der Karte.
 
 ![Popup](doc/popup.png)
 
@@ -99,8 +99,8 @@ Die Schwellen stehen oben in `system/gpu-modus` (`BUSY_MID`, `BUSY_HIGH`, `HIGH_
 
 ## Bedienung
 
-- **Klick aufs Modus-Symbol:** schaltet reihum weiter: Automatik → Stromsparen → Normal → Spiel → KI → Automatik. Die Spannungsabsenkung ist nicht Teil dieser Reihe. Eine kurze Plasma-Einblendung zeigt den neuen Modus. Schnelles Mehrfachklicken schickt nie mehrere Befehle gleichzeitig an den Helfer: Während ein Wechsel läuft, wird nur das Ziel vorgemerkt. In den Einstellungen abschaltbar.
-- **Klick daneben (auf die Werte) oder Mittelklick:** öffnet die Details.
+- **Klick aufs Modus-Symbol:** schaltet reihum weiter: Automatik → Stromsparen → Normal → Spiel → KI → Automatik. Die Spannungsabsenkung ist nicht Teil dieser Reihe. Eine kurze Plasma-Einblendung (unter Cinnamon eine flüchtige Benachrichtigung, die bei jedem Schritt aktualisiert wird) zeigt den neuen Modus. Schnelles Mehrfachklicken schickt nie mehrere Befehle gleichzeitig an den Helfer: Während ein Wechsel läuft, wird nur das Ziel vorgemerkt. In den Einstellungen abschaltbar.
+- **Klick daneben (auf die Werte) oder Mittelklick:** öffnet die Details (Cinnamon: nur Linksklick).
 - **Mausrad:** nach oben nächster, nach unten voriger Modus.
 - **Rechtsklick:** Menü mit „Details anzeigen“, Schnellwahl der Modi und den Einstellungen.
 - **Panel:** Symbol des aktiven Modus, daneben die Auslastung wie bei LightMon als Balken mit „GPU 7%“, dann Verbrauch und Hotspot-Temperatur. In den Einstellungen lässt sich das ändern, z. B. GPU-Takt einblenden oder den Messtakt anpassen. Ein rotes Symbol heißt: Die Karte weicht vom gewählten Modus ab.
@@ -113,14 +113,22 @@ Das Widget liest nur sysfs, jede Messung ist ein einziger `grep`-Aufruf. Nur zum
 
 | Pfad | Inhalt |
 |---|---|
-| `plasma6/` | das Plasmoid (`local.gpumodus`) |
+| `plasma6/` | das Plasmoid (`local.gpumodus`) für Plasma 6 |
+| `plasma5/` | dasselbe für Plasma 5 (Qt 5, `PlasmaCore.DataSource`, Menü über `plasmoid.setAction`) |
+| `cinnamon/gpumodus@local/` | Cinnamon-Applet (`applet.js`, `settings-schema.json`, `stylesheet.css`) |
 | `system/gpu-modus` | Helfer (Bash), setzt Profil und Grenze, merkt sich den Modus |
 | `system/gpu-modus.service` | stellt den Modus beim Systemstart wieder her (bei Automatik: startet den Dienst) |
 | `system/gpu-modus-auto.service` | Automatik-Dienst |
 | `system/gpu-modus.sleep` | stellt ihn nach dem Aufwachen wieder her |
 | `install.sh` / `uninstall.sh` | Systemteil installieren bzw. entfernen (mit sudo) |
-| `build.sh` | baut `dist/gpumodus-<ver>.plasmoid` |
-| `tests/` | `node --test`: Parser, Helfer, Automatik- und Overdrive-Simulation |
+| `build.sh` | baut die Pakete für alle drei Desktops nach `dist/` |
+| `tests/` | `node --test`: Parser, Helfer, Automatik- und Overdrive-Simulation, Gleichstand der drei Varianten |
+
+Die Logik (sysfs-Befehl, Auswertung, Modus-Reihenfolge, Leistungsgrenzen, Fehlermeldungen) steht in `parse.js`. Die Datei ist in allen drei Varianten **byte-gleich**: `plasma6/contents/code/parse.js` ist das Original, `plasma5/contents/code/` und `cinnamon/gpumodus@local/` haben Kopien. `build.sh` und die Tests brechen ab, wenn sie auseinanderlaufen. Cinnamon lädt sie mit `new Function()`, nachdem die QML-Zeile `.pragma library` entfernt ist. Änderungen also immer in plasma6 machen und danach kopieren:
+
+```bash
+cp plasma6/contents/code/parse.js plasma5/contents/code/ && cp plasma6/contents/code/parse.js cinnamon/gpumodus@local/
+```
 
 ### Rechte
 
@@ -145,17 +153,48 @@ Systemteil (einmal, mit Passwort):
 sudo ./install.sh
 ```
 
-Widget (ohne sudo):
+Der Systemteil ist für alle Desktops gleich. Danach das Widget (ohne sudo) bauen:
 
 ```bash
 ./build.sh
 ```
 
+Das legt in `dist/` ab: `gpumodus-1.1.plasmoid` (Plasma 6), `gpumodus-plasma5-1.1.plasmoid` und `gpumodus-cinnamon-1.1.zip`. Gibt es `dpkg-deb`, kommen `.deb`-Pakete für alle drei dazu. Unter Arch/CachyOS fehlt `dpkg-deb`, dann baut `./build.sh --deb` sie im Docker-Image `debian:trixie`. Die `.deb`-Pakete enthalten nur das Widget, nicht den Systemteil.
+
+### Plasma 6
+
 ```bash
-kpackagetool6 -t Plasma/Applet -i dist/gpumodus-1.0.plasmoid
+kpackagetool6 -t Plasma/Applet -i dist/gpumodus-1.1.plasmoid
 ```
 
-Für ein Update `-u` statt `-i` nehmen und danach `plasmashell` neu starten (oder ab- und wieder anmelden), sonst läuft im Panel noch die alte Version. Bei einem Update des Systemteils genügt erneut `sudo ./install.sh`. Danach Rechtsklick aufs Panel → *Miniprogramme hinzufügen* → „GPU-Modus“.
+Für ein Update `-u` statt `-i` nehmen und danach `plasmashell` neu starten (oder ab- und wieder anmelden), sonst läuft im Panel noch die alte Version. Danach Rechtsklick aufs Panel → *Miniprogramme hinzufügen* → „GPU-Modus“.
+
+### Plasma 5
+
+```bash
+kpackagetool5 -t Plasma/Applet -i dist/gpumodus-plasma5-1.1.plasmoid
+```
+
+Update mit `-u`, danach `plasmashell --replace &` oder neu anmelden. Alternativ das Paket `gpumodus-plasma5_1.1_all.deb` installieren.
+
+### Cinnamon (Linux Mint)
+
+```bash
+unzip -o dist/gpumodus-cinnamon-1.1.zip -d ~/.local/share/cinnamon/applets/
+```
+
+Danach Rechtsklick aufs Panel → *Applets* → „GPU-Modus“ hinzufügen. Nach einem Update das Applet über Rechtsklick → *Fehlerbehebung* → *Cinnamon neu starten* (oder `Strg+Alt+Esc`) neu laden. Alternativ systemweit über `sudo apt install ./dist/gpumodus-cinnamon_1.1_all.deb`. Die Einstellungen (Messtakt, Klick aufs Symbol, Werte im Panel) stehen unter Rechtsklick → *Konfigurieren*.
+
+Unterschiede zu Plasma: Das Rechtsklick-Menü markiert den Modus mit einem Punkt. Die Verlaufskurven sind immer blau. Statt der Plasma-Einblendung kommt beim Durchschalten eine Benachrichtigung.
+
+### Was wie getestet ist
+
+- **Plasma 6:** im Alltag auf diesem PC.
+- **Plasma 5 (5.27) und Cinnamon (6.4):** nur in Docker-Containern (Debian bookworm bzw. trixie) unter Xvfb, mit der echten Karte über `/sys`. Statt `sudo` lief eine Attrappe, die die Aufrufe mitschreibt. Geprüft sind Panel, Tooltip, Popup, Durchschalten per Klick und Mausrad, Modus-Karten und Spannungsknöpfe. Unter Cinnamon kamen Rechtsklick-Menü und Benachrichtigung dazu. Das Rechtsklick-Menü unter Plasma 5 ließ sich im Container nicht öffnen und ist ungetestet. Auf einem echten Plasma-5- oder Mint-Rechner lief noch keine der beiden Fassungen.
+
+### Update des Systemteils
+
+Erneut `sudo ./install.sh`.
 
 Prüfen auf der Kommandozeile:
 
@@ -173,10 +212,16 @@ sudo gpu-modus ki
 sudo ./uninstall.sh
 ```
 
-Das Skript beendet die Automatik, vergisst die Spannungsstufe, setzt die Karte auf **Normal** zurück (Profil, Grenze, Takt, Lüfter und Spannung auf Werkseinstellung) und entfernt Helfer, sudoers-Regel, beide Units, Aufwach-Haken und `/var/lib/gpu-modus`. Das Widget entfernst du so:
+Das Skript beendet die Automatik, vergisst die Spannungsstufe, setzt die Karte auf **Normal** zurück (Profil, Grenze, Takt, Lüfter und Spannung auf Werkseinstellung) und entfernt Helfer, sudoers-Regel, beide Units, Aufwach-Haken und `/var/lib/gpu-modus`. Das Widget entfernst du so (Plasma 6, unter Plasma 5 `kpackagetool5`):
 
 ```bash
 kpackagetool6 -t Plasma/Applet -r local.gpumodus
+```
+
+Unter Cinnamon das Applet aus dem Panel nehmen und den Ordner löschen:
+
+```bash
+rm -r ~/.local/share/cinnamon/applets/gpumodus@local
 ```
 
 Notfall: Ein Neustart ohne installierten Dienst stellt immer den Werkszustand her, denn die sysfs-Werte überleben keinen Neustart.

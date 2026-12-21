@@ -1,0 +1,136 @@
+/* Panel */
+.gpumodus-panel {
+    spacing: 5px;
+}
+.gpumodus-metric {
+    spacing: 3px;
+}
+.gpumodus-mode-icon {
+    icon-size: 1.1em;
+}
+.gpumodus-auto-badge {
+    font-size: 0.6em;
+    font-weight: bold;
+    color: #3daee9;
+}
+.gpumodus-bar-track {
+    width: 4px;
+    background-color: rgba(128, 128, 128, 0.35);
+    border-radius: 1px;
+}
+.gpumodus-ok {
+    background-color: #3daee9;
+}
+.gpumodus-warn {
+    background-color: #f67400;
+}
+.gpumodus-crit {
+    background-color: #da4453;
+}
+.gpumodus-text-warn {
+    color: #f67400;
+}
+.gpumodus-text-crit {
+    color: #da4453;
+}
+
+/* Farben der Modi wie im Plasma-Widget */
+.gpumodus-mode-stromsparen {
+    color: #27ae60;
+}
+.gpumodus-mode-spiel {
+    color: #f67400;
+}
+.gpumodus-mode-ki {
+    color: #3daee9;
+}
+.gpumodus-mode-warn {
+    color: #da4453;
+}
+
+/* Popup */
+.gpumodus-popup {
+    width: 30em;
+    spacing: 6px;
+}
+.gpumodus-header {
+    spacing: 6px;
+}
+.gpumodus-header-icon {
+    icon-size: 22px;
+}
+.gpumodus-bold {
+    font-weight: bold;
+}
+.gpumodus-small {
+    font-size: 0.85em;
+}
+.gpumodus-dim {
+    color: rgba(128, 128, 128, 1);
+}
+.gpumodus-cards,
+.gpumodus-tiles,
+.gpumodus-volt,
+.gpumodus-volt-buttons {
+    spacing: 6px;
+}
+.gpumodus-card {
+    padding: 4px 6px;
+    border-radius: 4px;
+    border: 1px solid transparent;
+    background-color: rgba(128, 128, 128, 0.12);
+}
+.gpumodus-card:hover {
+    background-color: rgba(128, 128, 128, 0.25);
+}
+.gpumodus-card-active {
+    background-color: rgba(61, 174, 233, 0.2);
+    border-color: #3daee9;
+}
+.gpumodus-card-auto {
+    background-color: rgba(61, 174, 233, 0.08);
+    border-color: rgba(61, 174, 233, 0.5);
+}
+.gpumodus-card-content {
+    spacing: 6px;
+}
+.gpumodus-card-icon {
+    icon-size: 22px;
+}
+.gpumodus-tile {
+    padding: 4px 8px;
+    border-radius: 3px;
+    background-color: rgba(128, 128, 128, 0.12);
+}
+.gpumodus-tile-value {
+    font-size: 1.2em;
+    font-weight: bold;
+}
+.gpumodus-spark {
+    height: 1.2em;
+    margin-top: 4px;
+}
+.gpumodus-button {
+    padding: 3px 8px;
+    border-radius: 3px;
+    border: 1px solid rgba(128, 128, 128, 0.5);
+}
+.gpumodus-button:hover {
+    background-color: rgba(128, 128, 128, 0.25);
+}
+.gpumodus-button-active {
+    background-color: rgba(61, 174, 233, 0.25);
+    border-color: #3daee9;
+}
+.gpumodus-msg-ok {
+    color: #27ae60;
+}
+.gpumodus-msg-warn {
+    color: #f67400;
+}
+
+/* Rechtsklick-Menü */
+.gpumodus-menu-title {
+    font-size: 0.9em;
+    color: rgba(160, 160, 160, 1);
+}

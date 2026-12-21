@@ -1,0 +1,8 @@
+{
+    "uuid": "gpumodus@local",
+    "name": "GPU-Modus",
+    "description": "Energiemodus der Radeon-Grafikkarte umschalten (Stromsparen, Normal, Spiel, KI) und Auslastung, Verbrauch, Temperatur und Takt anzeigen",
+    "version": "1.1",
+    "max-instances": 1,
+    "icon": "show-gpu-effects"
+}
