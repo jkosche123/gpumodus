@@ -1,0 +1,13 @@
+{
+    "KPlugin": {
+        "Id": "local.gpumodus",
+        "Name": "GPU-Modus",
+        "Description": "Energiemodus der Radeon-Grafikkarte umschalten (Stromsparen, Normal, Spiel, KI) und Auslastung, Verbrauch, Temperatur und Takt anzeigen",
+        "Icon": "show-gpu-effects",
+        "Category": "System Information",
+        "License": "GPL-2.0+",
+        "Version": "1.0"
+    },
+    "X-Plasma-API-Minimum-Version": "6.0",
+    "KPackageStructure": "Plasma/Applet"
+}

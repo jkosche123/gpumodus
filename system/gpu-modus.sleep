@@ -1,0 +1,5 @@
+#!/bin/sh
+# systemd-sleep-Haken: nach dem Aufwachen den gemerkten Grafikkarten-Modus erneut setzen
+[ "$1" = post ] || exit 0
+[ -x /usr/local/bin/gpu-modus ] || exit 0
+/usr/local/bin/gpu-modus wiederherstellen || true

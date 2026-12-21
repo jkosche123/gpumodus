@@ -1,0 +1,503 @@
+#!/bin/bash
+# gpu-modus – schaltet den Energiemodus einer AMD-Radeon-Grafikkarte (amdgpu).
+#
+#   gpu-modus stromsparen|normal|spiel|ki   Modus setzen und für den nächsten Start merken (root)
+#   gpu-modus automatik                     Automatik einschalten: wählt den Modus je nach Last (root)
+#   gpu-modus wiederherstellen              gemerkten Modus erneut setzen (Systemstart, Aufwachen; root)
+#   gpu-modus automatik-dienst              die Automatik-Schleife selbst (läuft in gpu-modus-auto.service)
+#   gpu-modus spannung-aus|spannung-25|spannung-50|spannung-75
+#                                           Spannungsabsenkung (Undervolt) in festen Stufen; gilt nur bis
+#                                           zum Neustart, solange sie nicht bestätigt ist (root)
+#   gpu-modus spannung-bestaetigen          aktuelle Stufe als stabil merken, gilt dann auch nach dem Neustart
+#   gpu-modus status                        aktuellen Zustand anzeigen (ohne root)
+#
+# Nimmt nur diese festen Wörter an, keine freien Werte. Die Watt-Grenzen werden aus den
+# Grenzen berechnet, die der Treiber selbst meldet (power1_cap_min/_default/_max).
+set -euo pipefail
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL=C
+
+STATE_DIR=/var/lib/gpu-modus
+STATE_FILE=$STATE_DIR/modus
+# Was die Automatik gerade gewählt hat und warum (für das Widget lesbar)
+RUN_DIR=/run/gpu-modus
+# Spannungsversatz in mV: in /run nur bis zum Neustart, in /var/lib erst nach Bestätigung
+VOLT_RUN=$RUN_DIR/spannung
+VOLT_SAVED=$STATE_DIR/spannung
+AUTO_UNIT=gpu-modus-auto.service
+MODES="stromsparen normal spiel ki automatik"
+
+# Automatik: Messtakt und Hysterese (Sekunden bzw. Prozent Auslastung)
+TICK=2
+BUSY_MID=10        # ab hier "normale" Last
+BUSY_HIGH=50       # ab hier hohe Last (Spiel oder KI)
+UP_SAMPLES=3       # so viele hohe Messungen in Folge, bevor auf Spiel/KI geschaltet wird (6 s)
+MID_SAMPLES=2      # so viele mittlere Messungen in Folge, bevor Stromsparen verlassen wird
+HIGH_HOLD=30       # Spiel/KI bleiben so lange nach der letzten hohen Messung
+MID_HOLD=60        # Normal bleibt so lange nach der letzten mittleren Messung, dann Stromsparen
+RECHECK=30         # so oft prüfen, ob die Karte noch den gewählten Modus hat (z. B. nach dem Aufwachen)
+
+die() {
+    echo "gpu-modus: $*" >&2
+    exit 1
+}
+
+# Erste AMD-Karte mit Power-Profilen; die cardN-Nummer kann sich beim Booten ändern
+find_card() {
+    local d
+    for d in /sys/class/drm/card[0-9]*/device; do
+        [ "$(cat "$d/vendor" 2>/dev/null)" = 0x1002 ] || continue
+        [ -e "$d/pp_power_profile_mode" ] || continue
+        echo "$d"
+        return 0
+    done
+    return 1
+}
+
+# Beim Systemstart lädt amdgpu eventuell erst nach dieser Unit: bis zu 30 s warten
+wait_card() {
+    local i
+    for i in $(seq 1 30); do
+        find_card && return 0
+        sleep 1
+    done
+    return 1
+}
+
+find_hwmon() {
+    local h
+    for h in "$1"/hwmon/hwmon*; do
+        [ -e "$h/power1_cap" ] && { echo "$h"; return 0; }
+    done
+    return 1
+}
+
+# Nummer eines Power-Profils, z. B. COMPUTE -> 5
+profile_index() {
+    sed -nE "s/^ *([0-9]+) +$2 *\\*? *:.*/\\1/p" "$1/pp_power_profile_mode" | head -n1
+}
+
+# Aktive Profile (mit Stern); seit Kernel 6.13 können es mehrere sein, z. B. wenn ROCm rechnet
+active_profiles() {
+    sed -nE 's/^ *[0-9]+ +([A-Z0-9_]+) *\* *:.*/\1/p' "$1/pp_power_profile_mode" | paste -sd' '
+}
+
+# Watt-Grenze in Mikrowatt für einen Modus
+cap_for() {
+    local hw=$1 mode=$2 min def max cap
+    min=$(cat "$hw/power1_cap_min")
+    def=$(cat "$hw/power1_cap_default")
+    max=$(cat "$hw/power1_cap_max")
+    case $mode in
+        stromsparen) cap=$min ;;
+        normal)      cap=$def ;;
+        spiel)       cap=$max ;;
+        # Dauerlast: etwa 7 % unter Standard, auf ganze Watt gerundet
+        ki)          cap=$(( def * 93 / 100 / 1000000 * 1000000 )) ;;
+    esac
+    [ "$cap" -lt "$min" ] && cap=$min
+    [ "$cap" -gt "$max" ] && cap=$max
+    echo "$cap"
+}
+
+# Stromsparen nutzt bewusst NICHT POWER_SAVING: gemessen hält dieses Profil die Navi-32-Karte im
+# Leerlauf bei 19–22 W statt 11–12 W. Gespart wird über Taktgrenze und Leistungsgrenze.
+profile_for() {
+    case $1 in
+        stromsparen) echo BOOTUP_DEFAULT ;;
+        normal)      echo BOOTUP_DEFAULT ;;
+        spiel)       echo 3D_FULL_SCREEN ;;
+        ki)          echo COMPUTE ;;
+    esac
+}
+
+# Höchster GPU-Takt in MHz (leer = Werkseinstellung). Speichertakt bleibt immer Werkseinstellung.
+sclk_max_for() {
+    case $1 in
+        stromsparen) echo 1800 ;;
+        ki)          echo 2000 ;;
+    esac
+}
+
+# Lüfter-Zieltemperatur (Hotspot, °C) und Temperatur, unter der der Lüfter stehen bleibt (leer = Werkseinstellung).
+# Die Firmware regelt weiter selbst; die Lüfterkurve wird nicht angefasst.
+fan_target_for() {
+    case $1 in
+        stromsparen) echo 95 ;;
+        spiel)       echo 80 ;;
+        ki)          echo 85 ;;
+    esac
+}
+fan_stop_for() {
+    case $1 in
+        stromsparen) echo 60 ;;
+        spiel)       echo 50 ;;
+    esac
+}
+
+volt_current() {
+    cat "$VOLT_RUN" 2>/dev/null || echo 0
+}
+
+# Taktgrenze, Lüfter und Spannung über die Overdrive-Tabelle: erst alles auf Werkseinstellung (r),
+# dann die Vorgaben des Modus, dann einmal übernehmen (c). Ohne Overdrive (ppfeaturemask) nichts tun.
+# Ein Befehl an die Overdrive-Tabelle (eigene Funktion, damit der Test sie ersetzen kann)
+od_put() {
+    echo "$2" > "$1"
+}
+
+set_od() {
+    local dev=$1 mode=$2 od=$1/pp_od_clk_voltage fan=$1/gpu_od/fan_ctrl sclk def volt t
+    [ -w "$od" ] || return 0
+    od_put "$od" r
+    sclk=$(sclk_max_for "$mode")
+    if [ -n "$sclk" ]; then
+        def=$(sed -n '/^OD_SCLK:/,/^OD_MCLK:/s/^1: *\([0-9]*\).*/\1/p' "$od")
+        if [ -n "$def" ] && [ "$sclk" -lt "$def" ]; then od_put "$od" "s 1 $sclk"; fi
+    fi
+    volt=$(volt_current)
+    if [ "$volt" != 0 ]; then od_put "$od" "vo $volt"; fi
+    if [ -d "$fan" ]; then
+        # auch einzeln zurücksetzen: je nach Kernel setzt das r oben die Lüfterwerte nicht mit zurück
+        od_put "$fan/fan_target_temperature" r
+        od_put "$fan/fan_zero_rpm_stop_temperature" r
+        t=$(fan_target_for "$mode")
+        if [ -n "$t" ]; then od_put "$fan/fan_target_temperature" "$t"; fi
+        t=$(fan_stop_for "$mode")
+        if [ -n "$t" ]; then od_put "$fan/fan_zero_rpm_stop_temperature" "$t"; fi
+    fi
+    od_put "$od" c
+}
+
+od_summary() {
+    local mode=$1 sclk t volt
+    sclk=$(sclk_max_for "$mode"); t=$(fan_target_for "$mode"); volt=$(volt_current)
+    printf 'GPU-Takt %s, Lüfter-Ziel %s, Spannung %s' "$([ -n "$sclk" ] && echo "max $sclk MHz" || echo Standard)" \
+        "$([ -n "$t" ] && echo "$t °C" || echo Standard)" "$([ "$volt" = 0 ] && echo Standard || echo "$volt mV")"
+}
+
+# Setzt Profil, Grenze, Takt, Lüfter und Spannung auf der Karte, ohne den Modus zu merken
+set_card() {
+    local dev=$1 hw=$2 mode=$3 profile idx cap
+    profile=$(profile_for "$mode")
+    idx=$(profile_index "$dev" "$profile")
+    [ -n "$idx" ] || die "Power-Profil $profile wird von der Karte nicht angeboten"
+    cap=$(cap_for "$hw" "$mode")
+    echo auto > "$dev/power_dpm_force_performance_level"
+    echo "$idx" > "$dev/pp_power_profile_mode"
+    # Overdrive vor der Leistungsgrenze: das Übernehmen der OD-Tabelle (c) setzt power1_cap zurück
+    set_od "$dev" "$mode"
+    echo "$cap" > "$hw/power1_cap"
+    echo "Profil $profile, Leistungsgrenze $(( cap / 1000000 )) W, $(od_summary "$mode")"
+}
+
+# true, wenn die Karte den Modus noch hat
+card_matches() {
+    local dev=$1 hw=$2 mode=$3
+    [ "$(cat "$dev/power_dpm_force_performance_level")" = auto ] || return 1
+    case " $(active_profiles "$dev") " in *" $(profile_for "$mode") "*) ;; *) return 1 ;; esac
+    # der Treiber rundet die Grenze (280 W geschrieben, 278 W gelesen): 5 W Spielraum
+    local diff=$(( $(cat "$hw/power1_cap") - $(cap_for "$hw" "$mode") ))
+    [ "${diff#-}" -le 5000000 ]
+}
+
+save_state() {
+    install -d -m 0755 "$STATE_DIR"
+    echo "$1" > "$STATE_FILE.neu"
+    chmod 0644 "$STATE_FILE.neu"
+    mv -f "$STATE_FILE.neu" "$STATE_FILE"
+}
+
+apply_mode() {
+    local mode=$1 dev hw msg
+    dev=$(wait_card) || die "keine AMD-Grafikkarte mit Power-Profilen gefunden"
+    hw=$(find_hwmon "$dev") || die "kein hwmon mit power1_cap unter $dev"
+    msg=$(set_card "$dev" "$hw" "$mode")
+    save_state "$mode"
+    logger -t gpu-modus "Modus $mode: $msg" 2>/dev/null || true
+    echo "Modus $mode: $msg"
+}
+
+lock() {
+    exec 9>/run/gpu-modus.lock
+    flock -w 10 9 || die "anderer Aufruf läuft noch"
+}
+
+need_root() {
+    [ "$(id -u)" -eq 0 ] || die "muss als root laufen (sudo gpu-modus $1)"
+}
+
+# ---------------------------------------------------------------------------
+# Automatik
+
+write_auto() {
+    # $1 Modus, $2 Grund
+    install -d -m 0755 "$RUN_DIR"
+    printf '%s\n' "$1" > "$RUN_DIR/auto-modus.neu"
+    printf '%s\n' "$2" > "$RUN_DIR/auto-grund.neu"
+    chmod 0644 "$RUN_DIR/auto-modus.neu" "$RUN_DIR/auto-grund.neu"
+    mv -f "$RUN_DIR/auto-modus.neu" "$RUN_DIR/auto-modus"
+    mv -f "$RUN_DIR/auto-grund.neu" "$RUN_DIR/auto-grund"
+}
+
+# GPU-Zeit aller Prozesse auf dieser Karte, eine Zeile pro DRM-Client:
+#   <client-id> <pid> <gfx-ns> <compute-ns>
+# Nur bei hoher Last aufgerufen; im Leerlauf liest die Automatik nur gpu_busy_percent.
+engine_times() {
+    local pdev=$1
+    grep -s -H -E '^(drm-pdev|drm-client-id|drm-engine-gfx|drm-engine-compute):' /proc/[0-9]*/fdinfo/* 2>/dev/null \
+        | awk -F'[:\t ]+' -v pdev="$pdev" '
+            {
+                split($1, p, "/"); key = $1; pid = p[3]
+                if ($2 == "drm-pdev") { dev[key] = $3 "" ($4 != "" ? ":" $4 ":" $5 : "") }
+                else if ($2 == "drm-client-id") { cid[key] = $3; owner[key] = pid }
+                else if ($2 == "drm-engine-gfx") { gfx[key] = $3 }
+                else if ($2 == "drm-engine-compute") { comp[key] = $3 }
+            }
+            END {
+                for (k in cid) {
+                    if (index(dev[k], pdev) == 0 && index(pdev, dev[k]) == 0) continue
+                    if (seen[cid[k]]++) continue
+                    print cid[k], owner[k], gfx[k] + 0, comp[k] + 0
+                }
+            }'
+}
+
+# Prozess mit offenem /dev/kfd (ROCm), Name des ersten
+kfd_process() {
+    local fd
+    for fd in /proc/[0-9]*/fd/*; do
+        if [ "$(readlink "$fd" 2>/dev/null)" = /dev/kfd ]; then
+            fd=${fd#/proc/}
+            cat "/proc/${fd%%/*}/comm" 2>/dev/null && return 0
+        fi
+    done 2>/dev/null
+    return 1
+}
+
+comm_of() {
+    cat "/proc/$1/comm" 2>/dev/null || echo "PID $1"
+}
+
+automatik_dienst() {
+    local dev hw pdev busy now cur="" want reason="" cur_name=""
+    local high_kind="" high_name="" high_count=0 mid_count=0
+    local last_high=0 last_mid prev_t=0 last_check=0
+    declare -A prev_gfx=() prev_comp=()
+    declare -A cur_gfx cur_comp
+    dev=$(wait_card) || die "keine AMD-Grafikkarte mit Power-Profilen gefunden"
+    hw=$(find_hwmon "$dev") || die "kein hwmon mit power1_cap unter $dev"
+    pdev=$(basename "$(readlink -f "$dev")")
+    last_mid=$(date +%s)
+    trap 'rm -f "$RUN_DIR/auto-modus" "$RUN_DIR/auto-grund"; exit 0' TERM INT
+
+    while true; do
+        now=$(date +%s)
+        busy=$(cat "$dev/gpu_busy_percent" 2>/dev/null || echo 0)
+
+        # Art der Last: nur bei hoher Auslastung die Prozesse ansehen
+        local kind="" name=""
+        if [ "$busy" -ge "$BUSY_HIGH" ]; then
+            local dt_ns gfx_sum=0 comp_sum=0 top_gfx=0 top_gfx_pid="" top_comp=0 top_comp_pid="" cid pid g c dg dc
+            cur_gfx=(); cur_comp=()
+            while read -r cid pid g c; do
+                cur_gfx[$cid]=$g; cur_comp[$cid]=$c
+                [ -n "${prev_gfx[$cid]:-}" ] || continue
+                dg=$(( g - prev_gfx[$cid] )); dc=$(( c - prev_comp[$cid] ))
+                [ "$dg" -lt 0 ] && dg=0; [ "$dc" -lt 0 ] && dc=0
+                gfx_sum=$(( gfx_sum + dg )); comp_sum=$(( comp_sum + dc ))
+                [ "$dg" -gt "$top_gfx" ] && { top_gfx=$dg; top_gfx_pid=$pid; }
+                [ "$dc" -gt "$top_comp" ] && { top_comp=$dc; top_comp_pid=$pid; }
+            done < <(engine_times "$pdev")
+            if [ "$prev_t" -gt 0 ]; then
+                dt_ns=$(( (now - prev_t) * 1000000000 ))
+                [ "$dt_ns" -gt 0 ] || dt_ns=1000000000
+                local gfx_pct=$(( gfx_sum * 100 / dt_ns )) comp_pct=$(( comp_sum * 100 / dt_ns )) kfd=""
+                if [ "$comp_pct" -ge 20 ] && [ "$comp_pct" -ge "$gfx_pct" ]; then
+                    kind=ki; name=$(comm_of "$top_comp_pid")
+                elif [ "$gfx_pct" -ge $(( busy / 2 )) ]; then
+                    kind=spiel; name=$(comm_of "$top_gfx_pid")
+                elif kfd=$(kfd_process); then
+                    # ROCm-Arbeit erscheint nicht in den DRM-Zählern, nur über /dev/kfd
+                    kind=ki; name=$kfd
+                else
+                    kind=spiel; name="unbekannt"
+                fi
+            fi
+            prev_gfx=(); prev_comp=()
+            for cid in "${!cur_gfx[@]}"; do prev_gfx[$cid]=${cur_gfx[$cid]}; prev_comp[$cid]=${cur_comp[$cid]}; done
+            prev_t=$now
+        else
+            # Zähler verwerfen, damit die erste hohe Messung nicht eine lange Pause mitrechnet
+            prev_gfx=(); prev_comp=(); prev_t=0
+        fi
+
+        if [ -n "$kind" ]; then
+            if [ "$kind" = "$high_kind" ]; then high_count=$(( high_count + 1 )); else high_kind=$kind; high_count=1; fi
+            high_name=$name
+        elif [ "$busy" -lt "$BUSY_HIGH" ]; then
+            high_count=0
+        fi
+        if [ "$busy" -ge "$BUSY_MID" ]; then mid_count=$(( mid_count + 1 )); else mid_count=0; fi
+        [ "$mid_count" -ge "$MID_SAMPLES" ] && last_mid=$now
+        # hohe Last zählt auch als mittlere, auch wenn ihre Art noch nicht feststeht
+        [ "$busy" -ge "$BUSY_HIGH" ] && last_mid=$now
+
+        # Entscheidung mit Hysterese: schnell hoch, langsam runter
+        if [ "$high_count" -ge "$UP_SAMPLES" ]; then
+            want=$high_kind; last_high=$now; cur_name=$high_name
+            reason="$high_name, $busy % Last"
+        elif { [ "$cur" = spiel ] || [ "$cur" = ki ]; } && [ $(( now - last_high )) -lt "$HIGH_HOLD" ]; then
+            want=$cur
+            reason="$cur_name, Nachlauf noch $(( HIGH_HOLD - (now - last_high) )) s"
+        elif [ $(( now - last_mid )) -lt "$MID_HOLD" ]; then
+            want=normal
+            if [ "$busy" -ge "$BUSY_MID" ]; then reason="$busy % Last"
+            else reason="Nachlauf noch $(( MID_HOLD - (now - last_mid) )) s bis Stromsparen"; fi
+        else
+            want=stromsparen; reason="Leerlauf, $busy % Last"
+        fi
+
+        if [ "$want" != "$cur" ]; then
+            if lock_try; then
+                set_card "$dev" "$hw" "$want" >/dev/null && logger -t gpu-modus "Automatik → $want ($reason)" 2>/dev/null || true
+                flock -u 9
+                cur=$want; last_check=$now
+            fi
+        elif [ $(( now - last_check )) -ge "$RECHECK" ]; then
+            # nach dem Aufwachen oder fremden Änderungen den Modus erneut setzen
+            if ! card_matches "$dev" "$hw" "$cur" && lock_try; then
+                set_card "$dev" "$hw" "$cur" >/dev/null || true
+                flock -u 9
+            fi
+            last_check=$now
+        fi
+        write_auto "$cur" "$reason"
+        sleep "$TICK"
+    done
+}
+
+lock_try() {
+    exec 9>/run/gpu-modus.lock
+    flock -w 2 9
+}
+
+status() {
+    local dev hw mode=normal
+    dev=$(find_card) || die "keine AMD-Grafikkarte mit Power-Profilen gefunden"
+    hw=$(find_hwmon "$dev") || die "kein hwmon mit power1_cap unter $dev"
+    [ -r "$STATE_FILE" ] && mode=$(cat "$STATE_FILE")
+    if [ "$mode" = automatik ] && [ -r "$RUN_DIR/auto-modus" ]; then
+        mode="automatik → $(cat "$RUN_DIR/auto-modus") ($(cat "$RUN_DIR/auto-grund"))"
+    fi
+    echo "Modus:           $mode"
+    echo "Karte:           $dev"
+    echo "Leistungsstufe:  $(cat "$dev/power_dpm_force_performance_level")"
+    echo "Power-Profil:    $(active_profiles "$dev")"
+    echo "Leistungsgrenze: $(( $(cat "$hw/power1_cap") / 1000000 )) W" \
+        "(min $(( $(cat "$hw/power1_cap_min") / 1000000 )), Standard $(( $(cat "$hw/power1_cap_default") / 1000000 )), max $(( $(cat "$hw/power1_cap_max") / 1000000 )))"
+    if [ -r "$dev/pp_od_clk_voltage" ]; then
+        echo "GPU-Takt max:    $(sed -n '/^OD_SCLK:/,/^OD_MCLK:/s/^1: *\([0-9]*\).*/\1/p' "$dev/pp_od_clk_voltage") MHz"
+        echo "Spannung:        $(sed -n '/^OD_VDDGFX_OFFSET:/{n;p}' "$dev/pp_od_clk_voltage")" \
+            "$([ -r "$VOLT_SAVED" ] && echo "(bestätigt: $(cat "$VOLT_SAVED") mV)" || { [ "$(volt_current)" != 0 ] && echo "(nicht bestätigt, nur bis zum Neustart)"; } || true)"
+    fi
+    if [ -r "$dev/gpu_od/fan_ctrl/fan_target_temperature" ]; then
+        echo "Lüfter-Ziel:     $(sed -n 2p "$dev/gpu_od/fan_ctrl/fan_target_temperature") °C, Stopp unter $(sed -n 2p "$dev/gpu_od/fan_ctrl/fan_zero_rpm_stop_temperature") °C, Zero-RPM $(sed -n 2p "$dev/gpu_od/fan_ctrl/fan_zero_rpm_enable")"
+    fi
+}
+
+# Spannungsstufe setzen und mit dem Modus, den die Karte gerade hat, übernehmen
+set_volt() {
+    local volt=$1 dev hw mode=normal
+    dev=$(wait_card) || die "keine AMD-Grafikkarte mit Power-Profilen gefunden"
+    hw=$(find_hwmon "$dev") || die "kein hwmon mit power1_cap unter $dev"
+    [ -w "$dev/pp_od_clk_voltage" ] || die "Overdrive ist aus (Kernel-Parameter amdgpu.ppfeaturemask)"
+    install -d -m 0755 "$RUN_DIR"
+    echo "$volt" > "$VOLT_RUN"
+    chmod 0644 "$VOLT_RUN"
+    # "aus" vergisst auch eine bestätigte Stufe; eine neue Stufe gilt erst nach Bestätigung nach dem Neustart
+    [ "$volt" = 0 ] && rm -f "$VOLT_SAVED"
+    [ -r "$STATE_FILE" ] && mode=$(cat "$STATE_FILE")
+    if [ "$mode" = automatik ]; then
+        mode=$(cat "$RUN_DIR/auto-modus" 2>/dev/null || echo normal)
+    fi
+    set_od "$dev" "$mode"
+    cap_for "$hw" "$mode" > "$hw/power1_cap"
+    logger -t gpu-modus "Spannung ${volt} mV (Modus $mode)" 2>/dev/null || true
+    if [ "$volt" = 0 ]; then echo "Spannung: Werkseinstellung"
+    else echo "Spannung: $volt mV – gilt bis zum Neustart; nach ausgiebigem Test mit 'gpu-modus spannung-bestaetigen' dauerhaft machen"; fi
+}
+
+stop_automatik() {
+    systemctl stop "$AUTO_UNIT" 2>/dev/null || true
+    rm -f "$RUN_DIR/auto-modus" "$RUN_DIR/auto-grund"
+}
+
+[ $# -eq 1 ] || die "Aufruf: gpu-modus {$(echo $MODES | tr ' ' '|')|spannung-aus|spannung-25|spannung-50|spannung-75|spannung-bestaetigen|wiederherstellen|status}"
+
+case $1 in
+    stromsparen|normal|spiel|ki)
+        need_root "$1"
+        # ein von Hand gewählter Modus schaltet die Automatik aus
+        stop_automatik
+        lock
+        apply_mode "$1"
+        ;;
+    spannung-aus|spannung-25|spannung-50|spannung-75)
+        need_root "$1"
+        lock
+        v=${1#spannung-}
+        [ "$v" = aus ] && v=0 || v=-$v
+        set_volt "$v"
+        ;;
+    spannung-bestaetigen)
+        need_root "$1"
+        v=$(volt_current)
+        [ "$v" != 0 ] || die "keine Spannungsabsenkung aktiv"
+        save_state_file() { install -d -m 0755 "$STATE_DIR"; echo "$v" > "$VOLT_SAVED"; chmod 0644 "$VOLT_SAVED"; }
+        save_state_file
+        logger -t gpu-modus "Spannung $v mV als stabil bestätigt" 2>/dev/null || true
+        echo "Spannung $v mV bestätigt – gilt jetzt auch nach dem Neustart"
+        ;;
+    automatik)
+        need_root "$1"
+        save_state automatik
+        systemctl restart "$AUTO_UNIT"
+        logger -t gpu-modus "Automatik eingeschaltet" 2>/dev/null || true
+        echo "Automatik eingeschaltet"
+        ;;
+    automatik-dienst)
+        need_root "$1"
+        automatik_dienst
+        ;;
+    wiederherstellen)
+        need_root "$1"
+        # bestätigte Spannungsstufe nach dem Neustart übernehmen (nach dem Aufwachen gilt die laufende weiter)
+        if [ ! -e "$VOLT_RUN" ] && [ -r "$VOLT_SAVED" ]; then
+            install -d -m 0755 "$RUN_DIR"
+            cp "$VOLT_SAVED" "$VOLT_RUN"
+            chmod 0644 "$VOLT_RUN"
+        fi
+        mode=normal
+        [ -r "$STATE_FILE" ] && mode=$(cat "$STATE_FILE")
+        case $mode in
+            automatik)
+                # --no-block: beim Systemstart nicht auf die eigene Unit warten
+                systemctl restart --no-block "$AUTO_UNIT"
+                exit 0
+                ;;
+            stromsparen|normal|spiel|ki) ;;
+            *) die "unbekannter gespeicherter Modus: $mode" ;;
+        esac
+        # Normal ohne Spannungsabsenkung ist der Zustand nach dem Booten, da gibt es nichts zu tun
+        [ "$mode" = normal ] && [ "$(volt_current)" = 0 ] && exit 0
+        lock
+        apply_mode "$mode"
+        ;;
+    status)
+        status
+        ;;
+    *)
+        die "unbekannter Modus: $1 (erlaubt: $MODES)"
+        ;;
+esac

@@ -1,0 +1,11 @@
+[Unit]
+Description=Grafikkarten-Modus (gpu-modus) nach dem Start wiederherstellen
+After=systemd-modules-load.service
+ConditionPathExists=/var/lib/gpu-modus/modus
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/gpu-modus wiederherstellen
+
+[Install]
+WantedBy=multi-user.target
