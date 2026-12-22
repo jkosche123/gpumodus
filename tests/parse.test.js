@@ -2,6 +2,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
+const os = require("node:os");
 const path = require("node:path");
 const vm = require("node:vm");
 const { execFileSync } = require("node:child_process");
@@ -163,4 +164,84 @@ test("Helfer schreibt je Modus die richtigen Overdrive-Befehle (Simulation)", ()
     // Spannung bleibt in jedem Modus erhalten, auch wenn die Automatik umschaltet
     assert.ok(sim("spiel", "-50").includes("pp_od_clk_voltage <- vo -50"));
     assert.ok(!sim("spiel").some(l => l.includes("vo ")));
+});
+
+// Nachgebaute sysfs-Dateien mit den Formaten der RX 7800 XT
+function fakeCard() {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "gpumodus-"));
+    const dev = path.join(root, "device");
+    const hw = path.join(dev, "hwmon", "hwmon9");
+    const state = path.join(root, "state");
+    fs.mkdirSync(hw, { recursive: true });
+    fs.mkdirSync(path.join(dev, "gpu_od", "fan_ctrl"), { recursive: true });
+    fs.mkdirSync(state);
+    const w = (f, t) => fs.writeFileSync(f, t);
+    w(dev + "/gpu_busy_percent", "97\n");
+    w(dev + "/mem_busy_percent", "12\n");
+    w(dev + "/mem_info_vram_used", "1073741824\n");
+    w(dev + "/mem_info_vram_total", "17163091968\n");
+    w(dev + "/power_dpm_force_performance_level", "auto\n");
+    w(dev + "/pp_power_profile_mode", "PROFILE_INDEX(NAME) CLOCK_TYPE(NAME) FPS\n 0 BOOTUP_DEFAULT :\n"
+        + "                    0(       GFXCLK)       0\n 5 COMPUTE*:\n                    0(       GFXCLK)       0\n");
+    w(dev + "/pp_od_clk_voltage", "OD_SCLK:\n0: 500Mhz\n1: 2000Mhz\nOD_MCLK:\n0: 97Mhz\n1: 1219MHz\nOD_RANGE:\n"
+        + "SCLK:     500Mhz       5000Mhz\nOD_VDDGFX_OFFSET:\n-25mV\n");
+    w(dev + "/gpu_od/fan_ctrl/fan_target_temperature", "FAN_TARGET_TEMPERATURE:\n85\nOD_RANGE:\nTARGET_TEMPERATURE: 25 110\n");
+    w(dev + "/gpu_od/fan_ctrl/fan_zero_rpm_stop_temperature", "FAN_ZERO_RPM_STOP_TEMPERATURE:\n55\nOD_RANGE:\n");
+    for (const [f, v] of [["power1_average", "180000000"], ["power1_cap", "219000000"], ["power1_cap_min", "212000000"],
+        ["power1_cap_default", "236000000"], ["power1_cap_max", "280000000"], ["temp1_input", "61000"],
+        ["temp2_input", "78000"], ["temp3_input", "70000"], ["freq1_input", "2000000000"], ["freq2_input", "1218000000"],
+        ["fan1_input", "1500"]]) w(hw + "/" + f, v + "\n");
+    w(state + "/modus", "ki\n");
+    w(state + "/spannung", "-25\n");
+    return { root, dev, hw, stateFile: state + "/modus" };
+}
+
+test("readCommand: vollständige Messung liest Profil, Overdrive und Lüftervorgaben mit einem awk", () => {
+    const c = fakeCard();
+    try {
+        const cmd = P.readCommand(c.dev, c.hw, c.stateFile);
+        assert.equal(cmd.match(/\bawk\b/g).length, 1);
+        assert.ok(!/\b(sed|grep|cat)\b/.test(cmd));
+        const s = P.parse(execFileSync("sh", ["-c", cmd], { encoding: "utf8" }));
+        assert.equal(s.full, true);
+        assert.deepEqual(Array.from(s.profiles), ["COMPUTE"]);
+        assert.equal(s.sclkLimit, 2000);
+        assert.equal(s.voltOffset, -25);
+        assert.equal(s.voltSaved, -25);
+        assert.equal(s.fanTarget, 85);
+        assert.equal(s.fanStop, 55);
+        assert.deepEqual([s.cap, s.capMin, s.capDefault, s.capMax], [219, 212, 236, 280]);
+        assert.equal(s.load, 97);
+        assert.equal(s.storedMode, "ki");
+        assert.equal(P.deviates("ki", s), false);
+    } finally {
+        fs.rmSync(c.root, { recursive: true, force: true });
+    }
+});
+
+test("readCommand: leichte Messung mit einem grep, langsame Werte aus der letzten vollständigen", () => {
+    const c = fakeCard();
+    try {
+        const light = P.readCommand(c.dev, c.hw, c.stateFile, false);
+        assert.equal(light.match(/\bgrep\b/g).length, 1);
+        for (const f of ["pp_power_profile_mode", "pp_od_clk_voltage", "power1_cap", "fan_target_temperature", "mem_info_vram_total"]) {
+            assert.ok(!light.includes(f), f);
+        }
+        const full = P.parse(execFileSync("sh", ["-c", P.readCommand(c.dev, c.hw, c.stateFile)], { encoding: "utf8" }));
+        fs.writeFileSync(c.dev + "/gpu_busy_percent", "3\n");
+        const out = execFileSync("sh", ["-c", light], { encoding: "utf8" });
+        const s = P.parse(out, full);
+        assert.equal(s.full, false);
+        assert.equal(s.load, 3);
+        for (const k of P.slowFields) assert.deepEqual(s[k], full[k], k);
+        // ohne vorige Messung bleiben die langsamen Werte leer, statt falsch zu sein
+        assert.ok(Number.isNaN(P.parse(out).cap));
+    } finally {
+        fs.rmSync(c.root, { recursive: true, force: true });
+    }
+});
+
+test("readCommand: fehlende Dateien stören nicht", () => {
+    const out = execFileSync("sh", ["-c", P.readCommand("/nicht/da", "/nicht/da/hwmon0", "/nicht/da/modus")], { encoding: "utf8" });
+    assert.equal(out, "voll:1\n");
 });

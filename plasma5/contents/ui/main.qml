@@ -28,6 +28,10 @@ Item {
     property string hwmon: ""
     property bool helper: false
     readonly property string readCommand: dev !== "" && hwmon !== "" ? Parse.readCommand(dev, hwmon, stateFile) : ""
+    // ohne Power-Profil, Overdrive-Tabelle und Grenzen; die ändern sich nur beim Moduswechsel
+    readonly property string readLightCommand: readCommand !== "" ? Parse.readCommand(dev, hwmon, stateFile, false) : ""
+    // Zeit der letzten vollständigen Messung (ms)
+    property double lastFull: 0
 
     // Letzter Messwert (siehe Parse.parse)
     property var s: null
@@ -101,7 +105,7 @@ Item {
         probe();
     }
 
-    onExpandedChanged: { if (root.expanded) sample(); }
+    onExpandedChanged: { if (root.expanded) sample(true); }
     onDevChanged: syncMenu()
 
     // Plasma ruft beim Klick auf einen Menüeintrag action_<name>() auf
@@ -147,20 +151,24 @@ Item {
             helper = p.helper;
             probed = true;
             if (dev !== "") {
-                sample();
+                sample(true);
                 poll.start();
             }
         });
     }
 
-    function sample() {
+    // Vollständig beim Öffnen, nach einem Wechsel und sonst alle 30 s (offen alle 10 s), dazwischen leicht
+    function sample(forceFull) {
         if (readCommand === "") return;
-        exec.run(readCommand, function (data) { update(data["stdout"] || ""); });
+        var now = Date.now();
+        var full = forceFull === true || s === null || now - lastFull >= (expanded ? 10000 : 30000);
+        if (full) lastFull = now;
+        exec.run(full ? readCommand : readLightCommand, function (data) { update(data["stdout"] || ""); });
     }
 
     function update(out) {
         var now = Date.now();
-        var cur = Parse.parse(out);
+        var cur = Parse.parse(out, s);
         s = cur;
         loadHistory = Parse.historyAdd(loadHistory, now, cur.load, historySpan);
         wattsHistory = Parse.historyAdd(wattsHistory, now, cur.watts, historySpan);
@@ -206,7 +214,7 @@ Item {
                 if (!root.expanded) notify(i18n("Grafikkarten-Modus nicht umgeschaltet"), message);
             }
             clearMessage.restart();
-            sample();
+            sample(true);
             if (pendingTarget !== "") {
                 var next = pendingTarget;
                 pendingTarget = "";
@@ -234,7 +242,7 @@ Item {
             messageIsError = data["exit code"] !== 0;
             message = messageIsError ? Parse.switchError(data["stderr"]) : okText;
             clearMessage.restart();
-            sample();
+            sample(true);
         });
     }
 

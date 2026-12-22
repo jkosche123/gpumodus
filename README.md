@@ -107,7 +107,12 @@ Die Schwellen stehen oben in `system/gpu-modus` (`BUSY_MID`, `BUSY_HIGH`, `HIGH_
 - **Popup (kompakt):** die vier Modus-Knöpfe mit Watt, Takt- und Lüftervorgabe in einer Zeile (Beschreibung und Power-Profil im Tooltip), darunter Automatik, dann vier Kacheln, ganz unten die Spannungsabsenkung mit kurzem Warnhinweis (ausführlich im Tooltip) und vier Kacheln mit Verlaufskurve (Auslastung mit VRAM, Verbrauch mit Grenze, Temperatur mit Chip/Speicher/Lüfter, GPU- und Speichertakt).
 - **Tooltip:** alle Werte auf einen Blick.
 
-Das Widget liest nur sysfs, jede Messung ist ein einziger `grep`-Aufruf. Nur zum Umschalten ruft es `sudo -n /usr/local/bin/gpu-modus <modus>` auf.
+Das Widget liest nur sysfs. Nur zum Umschalten ruft es `sudo -n /usr/local/bin/gpu-modus <modus>` auf.
+
+- **Leichte Messung** (jeder Takt): ein einziger `grep` über Auslastung, Verbrauch, Temperaturen, Takt, Lüfter und Modus.
+- **Vollständige Messung** (ein `awk`): zusätzlich Power-Profil, Overdrive-Tabelle (Taktgrenze, Spannung), Lüftervorgaben und Grenzen. Sie ändern sich nur beim Moduswechsel. Das Widget liest sie beim Öffnen des Popups, gleich nach jedem Wechsel und sonst alle 30 s (bei offenem Popup alle 10 s). Dazwischen gelten die Werte der letzten vollständigen Messung.
+- Grund: `pp_power_profile_mode` braucht im Treiber allein etwa 2 ms, `power1_cap` 0,5 ms, jede andere Datei rund 25 µs. Gemessen an der RX 7800 XT: leichte Messung 2,8 ms, vollständige 6,8 ms, vorher (sieben Prozesse pro Takt, immer alles) rund 10 ms.
+- Ändert ein anderes Programm Profil oder Grenze, zeigt das rote Symbol es deshalb spätestens nach 30 s.
 
 ## Aufbau
 

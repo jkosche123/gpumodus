@@ -151,6 +151,9 @@ class GpuModusApplet extends Applet.Applet {
         this.hwmon = "";
         this.helper = false;
         this.readCommand = "";
+        this.readLightCommand = "";
+        this.lastFull = 0;
+        this.fullPending = false;
         // letzter Messwert (siehe parse.js) und daraus abgeleitet der Zustand
         this.s = null;
         this.mode = "";
@@ -423,7 +426,7 @@ class GpuModusApplet extends Applet.Applet {
         this.menu.connect("open-state-changed", (menu, open) => {
             if (open) {
                 this._updateMenu();
-                this._sample();
+                this._sample(true);
             }
         });
 
@@ -657,10 +660,12 @@ class GpuModusApplet extends Applet.Applet {
             this.helper = p.helper;
             this.probed = true;
             this.readCommand = this.dev !== "" && this.hwmon !== "" ? this.P.readCommand(this.dev, this.hwmon, STATE_FILE) : "";
+            // ohne Power-Profil, Overdrive-Tabelle und Grenzen; die ändern sich nur beim Moduswechsel
+            this.readLightCommand = this.readCommand !== "" ? this.P.readCommand(this.dev, this.hwmon, STATE_FILE, false) : "";
             this._updateContextMenu();
             this._updateMenu();
             if (this.dev !== "") {
-                this._sample();
+                this._sample(true);
                 this._restartTimer();
             }
         });
@@ -676,25 +681,37 @@ class GpuModusApplet extends Applet.Applet {
         if (this.dev === "") return;
         const seconds = Math.max(1, this.interval || 2);
         this.timerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, seconds * 1000, () => {
-            this._sample();
+            this._sample(false);
             return GLib.SOURCE_CONTINUE;
         });
     }
 
-    _sample() {
-        // nie zwei Messungen gleichzeitig, falls die Shell einmal hängt
-        if (this.readCommand === "" || this.sampling) return;
+    // Vollständig beim Öffnen, nach einem Wechsel und sonst alle 30 s (offen alle 10 s), dazwischen leicht
+    _sample(forceFull = false) {
+        if (this.readCommand === "") return;
+        // nie zwei Messungen gleichzeitig, falls die Shell einmal hängt; eine verlangte vollständige wird nachgeholt
+        if (this.sampling) {
+            if (forceFull) this.fullPending = true;
+            return;
+        }
+        const now = Date.now();
+        const full = forceFull || this.fullPending || this.s === null
+            || now - (this.lastFull || 0) >= (this.menu && this.menu.isOpen ? 10000 : 30000);
+        this.fullPending = false;
+        if (full) this.lastFull = now;
         this.sampling = true;
-        run(this.readCommand, data => {
+        run(full ? this.readCommand : this.readLightCommand, data => {
             this.sampling = false;
-            if (!this.removed) this._update(data.stdout);
+            if (this.removed) return;
+            this._update(data.stdout);
+            if (this.fullPending) this._sample(true);
         });
     }
 
     _update(out) {
         const P = this.P;
         const now = Date.now();
-        const s = P.parse(out);
+        const s = P.parse(out, this.s);
         this.s = s;
         this.mode = P.currentMode(s);
         this.automatic = this.mode === "automatik";
@@ -753,7 +770,7 @@ class GpuModusApplet extends Applet.Applet {
             this._clearMessageLater();
             this._updatePanel();
             this._updateMenu();
-            this._sample();
+            this._sample(true);
             if (this.pendingTarget !== "") {
                 const next = this.pendingTarget;
                 this.pendingTarget = "";
@@ -784,7 +801,7 @@ class GpuModusApplet extends Applet.Applet {
             this.message = this.messageIsError ? this.P.switchError(data.stderr) : okText;
             this._clearMessageLater();
             this._updateMenu();
-            this._sample();
+            this._sample(true);
         });
     }
 

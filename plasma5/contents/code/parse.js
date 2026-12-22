@@ -23,23 +23,46 @@ function parseProbe(text) {
 }
 
 // Befehl für einen Messtakt: grep -H liefert "pfad:wert", danach die aktiven Profile mit Präfix "profil:"
-function readCommand(dev, hwmon, stateFile) {
-    var files = ["gpu_busy_percent", "mem_busy_percent", "mem_info_vram_used", "mem_info_vram_total",
+// Messbefehl: ein einziges awk liest alle Dateien und gibt "<datei>:<zeile>" bzw. "<schlüssel>:<wert>" aus.
+// full = false lässt die langsamen Dateien weg, die sich nur beim Moduswechsel ändern (Power-Profil braucht
+// im Treiber allein ~2 ms, dazu Overdrive-Tabelle, Lüftervorgaben, Grenzen); parse() übernimmt sie dann
+// aus der letzten vollständigen Messung. Fehlende Dateien überspringt die Shell, bevor awk startet.
+var slowDeviceFiles = ["mem_info_vram_total", "pp_power_profile_mode", "pp_od_clk_voltage",
+    "gpu_od/fan_ctrl/fan_target_temperature", "gpu_od/fan_ctrl/fan_zero_rpm_stop_temperature"];
+var slowHwmonFiles = ["power1_cap", "power1_cap_min", "power1_cap_default", "power1_cap_max"];
+
+function readCommand(dev, hwmon, stateFile, full) {
+    var withSlow = full !== false;
+    var files = ["gpu_busy_percent", "mem_busy_percent", "mem_info_vram_used",
         "power_dpm_force_performance_level"].map(function (f) { return dev + "/" + f; });
-    ["power1_average", "power1_input", "power1_cap", "power1_cap_min", "power1_cap_default", "power1_cap_max",
-        "temp1_input", "temp2_input", "temp3_input", "freq1_input", "freq2_input", "fan1_input"].forEach(function (f) {
-        files.push(hwmon + "/" + f);
-    });
+    ["power1_average", "power1_input", "temp1_input", "temp2_input", "temp3_input",
+        "freq1_input", "freq2_input", "fan1_input"].forEach(function (f) { files.push(hwmon + "/" + f); });
     var stateDir = stateFile.slice(0, stateFile.lastIndexOf("/"));
     files.push(stateFile, "/run/gpu-modus/auto-modus", "/run/gpu-modus/auto-grund", "/run/gpu-modus/spannung");
-    // bestätigte Spannung heißt auch "spannung": eigener Schlüssel
-    return "grep -sH . " + files.join(" ")
-        + "; sed 's/^/spannung-bestaetigt:/' " + stateDir + "/spannung 2>/dev/null"
-        + "; grep -sE '^ *[0-9]+ +[A-Z0-9_]+ *[*]' " + dev + "/pp_power_profile_mode | sed 's/^/profil:/'"
-        // Overdrive: höchster GPU-Takt und Spannungsversatz; Lüfter-Zieltemperatur und Stopp-Temperatur
-        + "; sed -n '/^OD_SCLK:/,/^OD_MCLK:/s/^1: */odsclk:/p;/^OD_VDDGFX_OFFSET:/{n;s/^/odvolt:/p}' " + dev + "/pp_od_clk_voltage 2>/dev/null"
-        + "; sed -n '2s/^/fanziel:/p' " + dev + "/gpu_od/fan_ctrl/fan_target_temperature 2>/dev/null"
-        + "; sed -n '2s/^/fanstopp:/p' " + dev + "/gpu_od/fan_ctrl/fan_zero_rpm_stop_temperature 2>/dev/null";
+    // ohne die langsamen Dateien reicht ein grep (startet schneller als awk)
+    if (!withSlow) return "grep -sH . " + files.join(" ") + "; true";
+    {
+        slowDeviceFiles.forEach(function (f) { files.push(dev + "/" + f); });
+        slowHwmonFiles.forEach(function (f) { files.push(hwmon + "/" + f); });
+        // bestätigte Spannung heißt auch "spannung": eigener Schlüssel
+        files.push(stateDir + "/spannung");
+    }
+    // "voll:1" kennzeichnet eine vollständige Messung für parse()
+    var prog = "BEGIN { print \"voll:1\" } FNR == 1 { od = 0; vdd = 0 } "
+        + "FILENAME == S { print \"spannung-bestaetigt:\" $0; next } "
+        + "FILENAME ~ /pp_power_profile_mode$/ { if ($0 ~ /^ *[0-9]+ +[A-Z0-9_]+ *[*]/) print \"profil:\" $0; next } "
+        // Overdrive: höchster GPU-Takt (Zeile "1:" unter OD_SCLK) und Spannungsversatz (Zeile nach OD_VDDGFX_OFFSET)
+        + "FILENAME ~ /pp_od_clk_voltage$/ { if (vdd) { print \"odvolt:\" $0; vdd = 0 } "
+        + "if ($0 ~ /^OD_SCLK:/) od = 1; else if ($0 ~ /^OD_MCLK:/) od = 0; "
+        + "else if (od && $0 ~ /^1: */) { v = $0; sub(/^1: */, \"\", v); print \"odsclk:\" v } "
+        + "if ($0 ~ /^OD_VDDGFX_OFFSET:/) vdd = 1; next } "
+        // Lüfter-Zieltemperatur und Stopp-Temperatur stehen jeweils in Zeile 2
+        + "FILENAME ~ /fan_target_temperature$/ { if (FNR == 2) print \"fanziel:\" $0; next } "
+        + "FILENAME ~ /fan_zero_rpm_stop_temperature$/ { if (FNR == 2) print \"fanstopp:\" $0; next } "
+        + "$0 != \"\" { print FILENAME \":\" $0 }";
+    return "set --; for f in " + files.join(" ") + "; do [ -r \"$f\" ] && set -- \"$@\" \"$f\"; done; "
+        // ohne lesbare Datei liest awk /dev/null und gibt nur "voll:1" aus
+        + "awk -v S=" + stateDir + "/spannung '" + prog + "' \"$@\" < /dev/null; true";
 }
 
 function num(raw) {
@@ -47,7 +70,11 @@ function num(raw) {
     return isNaN(v) ? NaN : v;
 }
 
-function parse(text) {
+// Werte, die nur die vollständige Messung liest; bei einer leichten übernimmt parse() sie aus prev
+var slowFields = ["vramTotal", "cap", "capMin", "capDefault", "capMax", "profiles", "sclkLimit", "voltOffset",
+    "voltSaved", "fanTarget", "fanStop"];
+
+function parse(text, prev) {
     var raw = {};
     var profiles = [];
     String(text).split("\n").forEach(function (line) {
@@ -62,10 +89,11 @@ function parse(text) {
         }
         raw[key.slice(key.lastIndexOf("/") + 1)] = value;
     });
+    var full = raw.voll === "1";
     var power = num(raw.power1_input);
     if (isNaN(power)) power = num(raw.power1_average);
     var stored = raw.modus || "";
-    return {
+    var r = {
         load: num(raw.gpu_busy_percent),
         memLoad: num(raw.mem_busy_percent),
         vramUsed: num(raw.mem_info_vram_used),
@@ -93,8 +121,11 @@ function parse(text) {
         voltRun: raw.spannung !== undefined ? num(raw.spannung) : 0,
         voltSaved: raw["spannung-bestaetigt"] !== undefined ? num(raw["spannung-bestaetigt"]) : 0,
         fanTarget: num(raw.fanziel),
-        fanStop: num(raw.fanstopp)
+        fanStop: num(raw.fanstopp),
+        full: full
     };
+    if (!full && prev) slowFields.forEach(function (k) { r[k] = prev[k]; });
+    return r;
 }
 
 // Feste Spannungsstufen in mV (wie im Helfer); 0 = Werkseinstellung
