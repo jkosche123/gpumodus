@@ -1,0 +1,24 @@
+# PKGBUILD für CachyOS / Arch Linux (Plasma 6)
+# Bauen: PKGBUILD in einen leeren Ordner legen, dann `makepkg -si`
+# Enthält nur das Widget. Den Systemteil (root-Helfer, sudoers-Regel, systemd-Dienste)
+# installiert weiter `sudo ./install.sh` aus dem Quellcode.
+pkgname=gpumodus-plasma6
+pkgver=1.1
+pkgrel=1
+pkgdesc="Plasma 6 panel widget to switch AMD Radeon power modes and show load, power, temperature and clock"
+arch=('any')
+url="https://github.com/jkosche123/gpumodus"
+license=('GPL-2.0-or-later')
+depends=('plasma-workspace' 'kirigami' 'sudo')
+makedepends=('unzip')
+source=("gpumodus-$pkgver.plasmoid::$url/releases/download/v$pkgver/gpumodus-$pkgver.plasmoid")
+noextract=("gpumodus-$pkgver.plasmoid")
+sha256sums=('5fa7ad97c92228542704f1c757fe50f020d2a1fb6fc7eeac576e8fcc7b28f24f')
+
+package() {
+    local dest="$pkgdir/usr/share/plasma/plasmoids/local.gpumodus"
+    install -dm755 "$dest"
+    unzip -q "$srcdir/gpumodus-$pkgver.plasmoid" -d "$dest"
+    find "$dest" -type d -exec chmod 755 {} +
+    find "$dest" -type f -exec chmod 644 {} +
+}

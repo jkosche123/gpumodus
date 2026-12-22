@@ -122,6 +122,7 @@ Das Widget liest nur sysfs, jede Messung ist ein einziger `grep`-Aufruf. Nur zum
 | `system/gpu-modus.sleep` | stellt ihn nach dem Aufwachen wieder her |
 | `install.sh` / `uninstall.sh` | Systemteil installieren bzw. entfernen (mit sudo) |
 | `build.sh` | baut die Pakete für alle drei Desktops nach `dist/` |
+| `packaging/arch/PKGBUILD` | Arch-/CachyOS-Paket für Plasma 6, lädt das Plasmoid aus dem GitHub-Release |
 | `tests/` | `node --test`: Parser, Helfer, Automatik- und Overdrive-Simulation, Gleichstand der drei Varianten |
 
 Die Logik (sysfs-Befehl, Auswertung, Modus-Reihenfolge, Leistungsgrenzen, Fehlermeldungen) steht in `parse.js`. Die Datei ist in allen drei Varianten **byte-gleich**: `plasma6/contents/code/parse.js` ist das Original, `plasma5/contents/code/` und `cinnamon/gpumodus@local/` haben Kopien. `build.sh` und die Tests brechen ab, wenn sie auseinanderlaufen. Cinnamon lädt sie mit `new Function()`, nachdem die QML-Zeile `.pragma library` entfernt ist. Änderungen also immer in plasma6 machen und danach kopieren:
@@ -168,6 +169,14 @@ kpackagetool6 -t Plasma/Applet -i dist/gpumodus-1.1.plasmoid
 ```
 
 Für ein Update `-u` statt `-i` nehmen und danach `plasmashell` neu starten (oder ab- und wieder anmelden), sonst läuft im Panel noch die alte Version. Danach Rechtsklick aufs Panel → *Miniprogramme hinzufügen* → „GPU-Modus“.
+
+Unter CachyOS/Arch geht es auch als Paket. Der PKGBUILD lädt `gpumodus-1.1.plasmoid` aus dem GitHub-Release und prüft die eingetragene Prüfsumme:
+
+```bash
+cd packaging/arch && makepkg -si
+```
+
+Das Paket legt das Widget nach `/usr/share/plasma/plasmoids/local.gpumodus`. Eine mit `kpackagetool6` installierte Fassung in `~/.local/share/plasma/plasmoids/` vorher mit `kpackagetool6 -t Plasma/Applet -r local.gpumodus` entfernen, sonst gewinnt die im Benutzerordner. Bei einer neuen Version `pkgver` und `sha256sums` im PKGBUILD anpassen.
 
 ### Plasma 5
 
